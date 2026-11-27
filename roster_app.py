@@ -2337,15 +2337,9 @@ def manager_roster_page():
                         requested = intern_requests.get(intern_name)
                         if requested == line_num:
                             generation_log.append(f"Line {line_num}: {intern_name} (requested)")
-                        elif requested:
-                            empty = [ln for ln, n in eff_staff_per_line.items() if n == 0]
-                            why = (f"Line {line_num} has no paramedic and needed covering"
-                                   if line_num in empty else "mentor rotation/coverage")
-                            generation_log.append(
-                                f"Line {line_num}: {intern_name} (request for Line {requested} denied - {why})")
-                            coverage_denials += 1
-                        else:
+                        elif not requested:
                             generation_log.append(f"Line {line_num}: {intern_name} (intern rotation)")
+                        # Unmet requests are retried with small rearrangements in Step 3.6.
 
                 # ── Step 3.5: Coverage repair after intern moves ──
                 # Intern rotation may have created shortfalls. Try moving interns
@@ -2440,6 +2434,137 @@ def manager_roster_page():
                             post_intern_shortfalls = new_shortfalls
                             flexible_staff = [s for s in flexible_staff if s.name != staff.name]
                             improved = True
+
+                # ── Step 3.6: Grant intern line requests with small rearrangements ──
+                # An intern's request is granted when it doesn't cut their time with
+                # new mentors AND coverage can be kept with at most one swap, or two
+                # other people each moving to a very similar line (pattern shifted
+                # by 1-2 days). The cheapest such rearrangement is used.
+                if interns:
+                    def _line_offset(ln):
+                        return (2 * (ln - 1)) % 9
+
+                    def _days_apart(a, b):
+                        d = (_line_offset(a) - _line_offset(b)) % 9
+                        return min(d, 9 - d)
+
+                    def _similar_lines(ln):
+                        return [x for x in range(1, 10) if x != ln and _days_apart(x, ln) <= 2]
+
+                    def _interns_clash(assignments):
+                        lines = [assignments.get(i.name, 0) for i in interns]
+                        lines = [ln for ln in lines if ln]
+                        return len(lines) != len(set(lines))
+
+                    staff_by_name = {p.name: p for p in rotating_staff}
+
+                    def _transition_ok(name, frm, to):
+                        """Award rest rules hold across the changeover into the new line."""
+                        if frm == to or frm < 1:
+                            return True
+                        person = staff_by_name[name]
+                        ok, _ = RosterBoundaryValidator.validate_line_transition(
+                            cov_line_manager.lines[frm - 1], cov_line_manager.lines[to - 1],
+                            st.session_state.projected_roster_start,
+                            leave_periods=[(s, e) for s, e, _ in (person.leave_periods or [])],
+                        )
+                        return ok
+
+                    moved_for_requests = set()
+                    for intern in interns:
+                        requested = intern.requested_line
+                        current = working_assignments.get(intern.name, 0)
+                        if not requested or requested == current:
+                            continue
+
+                        def deny(why):
+                            generation_log.append(
+                                f"Line {current}: {intern.name} (request for Line {requested} denied - {why})")
+
+                        if any(o.name != intern.name and working_assignments.get(o.name) == requested
+                               for o in interns):
+                            deny("another intern is on that line")
+                            coverage_denials += 1
+                            continue
+
+                        mentors_now = intern_system.new_mentor_shifts(intern, current, working_assignments)
+                        mentors_req = intern_system.new_mentor_shifts(intern, requested, working_assignments)
+                        if mentors_req < mentors_now:
+                            deny(f"fewer shifts with new mentors ({mentors_req} vs {mentors_now})")
+                            coverage_denials += 1
+                            continue
+
+                        # People who can be moved to make room: no request of their own,
+                        # still on their current line, not already moved for someone else.
+                        flexible = []
+                        for p in rotating_staff:
+                            if p.name == intern.name or p.name in moved_for_requests:
+                                continue
+                            if p.name in conflict_handled or p.name in swap_handled:
+                                continue
+                            if p.requested_line or p.requested_dates_off:
+                                continue
+                            p_line = working_assignments.get(p.name, 0)
+                            if p_line < 1:
+                                continue
+                            if p.role != "Intern" and p_line != st.session_state.current_roster.get(p.name, 0):
+                                continue
+                            flexible.append((p.name, p_line))
+
+                        base = coverage_analyzer.count_shortfalls(
+                            coverage_analyzer.build_coverage_map(working_assignments))
+                        options = [{}]
+                        # One swap: someone takes the intern's old line.
+                        options += [{n: current} for n, ln in flexible]
+                        # One or two people each moving to a very similar line.
+                        singles = [(n, to, _days_apart(ln, to)) for n, ln in flexible
+                                   for to in _similar_lines(ln)]
+                        options += [{n: to} for n, to, _ in singles]
+                        options += [{a[0]: a[1], b[0]: b[1]}
+                                    for i, a in enumerate(singles) for b in singles[i + 1:]
+                                    if a[0] != b[0]]
+                        # Never move someone who didn't ask in a way that breaks rest rules.
+                        options = [o for o in options if all(
+                            _transition_ok(n, st.session_state.current_roster.get(n, 0), to)
+                            for n, to in o.items())]
+
+                        best = None
+                        for extra in options:
+                            trial = dict(working_assignments)
+                            trial[intern.name] = requested
+                            trial.update(extra)
+                            if _interns_clash(trial):
+                                continue
+                            after = coverage_analyzer.count_shortfalls(
+                                coverage_analyzer.build_coverage_map(trial))
+                            if after > base:
+                                continue
+                            cost = (len(extra), sum(
+                                _days_apart(working_assignments[n], to) for n, to in extra.items()), after)
+                            if best is None or cost < best[0]:
+                                best = (cost, extra)
+
+                        if best is None:
+                            deny("coverage can't be kept with a small rearrangement")
+                            coverage_denials += 1
+                            continue
+
+                        extra = best[1]
+                        working_assignments[intern.name] = requested
+                        final_assignments[intern.name] = requested
+                        moved_for_requests.add(intern.name)
+                        if extra:
+                            who = ", ".join(f"{n} to Line {to}" for n, to in extra.items())
+                            generation_log.append(f"Line {requested}: {intern.name} (requested - made room by moving {who})")
+                        else:
+                            generation_log.append(f"Line {requested}: {intern.name} (requested)")
+                        for n, to in extra.items():
+                            frm = working_assignments[n]
+                            working_assignments[n] = to
+                            final_assignments[n] = to
+                            moved_for_requests.add(n)
+                            generation_log.append(
+                                f"Line {to}: {n} (moved from Line {frm} to make room for {intern.name}'s request)")
 
                 # ── Step 4: Apply assignments to the RosterAssignment object ──
                 for staff in roster.staff:

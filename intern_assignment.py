@@ -222,6 +222,27 @@ class InternAssignmentSystem:
         # Return the best line
         return line_scores[0][0]
     
+    def new_mentor_shifts(self, intern: StaffMember, line_num: int,
+                          assignments: Dict[str, int]) -> int:
+        """Shifts the intern would share with paramedics they haven't worked
+        with in the last 2 rosters, if they were on `line_num`."""
+        history = self.request_histories.get(intern.name, RequestHistory(staff_name=intern.name))
+        intern_line = self.line_manager.lines[line_num - 1]
+        total = 0
+        for para in self.paramedics:
+            para_line = assignments.get(para.name, 0)
+            if para_line < 1 or history.has_worked_with_mentor(para.name, within_rosters=2):
+                continue
+            para_line_obj = self.line_manager.lines[para_line - 1]
+            d = self.roster_start
+            while d <= self.roster_end:
+                shift = intern_line.get_shift_type(d)
+                if (shift in ('D', 'N') and not intern.is_on_leave(d) and not para.is_on_leave(d)
+                        and para_line_obj.get_shift_type(d) == shift):
+                    total += 1
+                d += timedelta(days=1)
+        return total
+
     def _has_long_leave_block(self, staff: StaffMember) -> bool:
         """Check if staff has a leave period >= 14 days"""
         if not staff.leave_periods:
