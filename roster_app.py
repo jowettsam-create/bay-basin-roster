@@ -2094,9 +2094,67 @@ def manager_roster_page():
                             working_assignments[loser.name] = best_alt
                             final_assignments[loser.name] = best_alt
 
+                # ── Step 1.5: Line swaps and rotations ──
+                # When every line is needed for coverage, moving one person on
+                # their own always leaves a gap, so single requests get denied.
+                # Requests that form a loop — A wants B's line and B wants A's, or
+                # A→B's, B→C's, C→A's — leave coverage unchanged when everyone
+                # moves together, so find those loops and test each as one move.
+                MAX_ROTATION = 4
+                swap_handled = set()
+                cycle_requesters = {
+                    s.name: s for s in non_intern_rotating
+                    if s.name not in conflict_handled and s.requested_line
+                    and 0 < st.session_state.current_roster.get(s.name, 0) != s.requested_line
+                }
+
+                def _line_now(name):
+                    return st.session_state.current_roster.get(name, 0)
+
+                def _find_rotation(start):
+                    """Shortest loop of requests starting and ending at `start`'s line."""
+                    paths = [[start]]
+                    while paths:
+                        next_paths = []
+                        for path in paths:
+                            wanted = cycle_requesters[path[-1]].requested_line
+                            if len(path) >= 2 and wanted == _line_now(start):
+                                return path
+                            if len(path) == MAX_ROTATION:
+                                continue
+                            for other in cycle_requesters:
+                                if other not in path and other not in swap_handled and _line_now(other) == wanted:
+                                    next_paths.append(path + [other])
+                        paths = next_paths
+                    return None
+
+                for name in list(cycle_requesters):
+                    if name in swap_handled:
+                        continue
+                    rotation = _find_rotation(name)
+                    if not rotation:
+                        continue
+                    swap_handled.update(rotation)
+                    moves = {n: cycle_requesters[n].requested_line for n in rotation}
+                    result = coverage_analyzer.evaluate_moves(working_assignments, moves)
+                    approved = result['delta'] <= 0
+                    for n in rotation:
+                        others = [o for o in rotation if o != n]
+                        kind = "swap" if len(rotation) == 2 else f"{len(rotation)}-way swap"
+                        line = moves[n] if approved else _line_now(n)
+                        working_assignments[n] = line
+                        final_assignments[n] = line
+                        if approved:
+                            generation_log.append(f"Line {line}: {n} ({kind} with {', '.join(others)})")
+                        else:
+                            generation_log.append(
+                                f"Line {line}: {n} ({kind} with {', '.join(others)} to Line {moves[n]} denied - coverage)")
+                    if not approved:
+                        coverage_denials += len(rotation)
+
                 # ── Step 2: Assign non-intern staff not involved in conflicts ──
                 for staff in non_intern_rotating:
-                    if staff.name in conflict_handled:
+                    if staff.name in conflict_handled or staff.name in swap_handled:
                         continue
 
                     current_line = st.session_state.current_roster.get(staff.name, 0)
@@ -2272,10 +2330,22 @@ def manager_roster_page():
                     intern_system.effective_staff_per_line = eff_staff_per_line
                     intern_assignments = intern_system.assign_interns()
 
+                    intern_requests = {i.name: i.requested_line for i in interns if i.requested_line}
                     for intern_name, line_num in intern_assignments.items():
                         working_assignments[intern_name] = line_num
                         final_assignments[intern_name] = line_num
-                        generation_log.append(f"Line {line_num}: {intern_name} (intern rotation)")
+                        requested = intern_requests.get(intern_name)
+                        if requested == line_num:
+                            generation_log.append(f"Line {line_num}: {intern_name} (requested)")
+                        elif requested:
+                            empty = [ln for ln, n in eff_staff_per_line.items() if n == 0]
+                            why = (f"Line {line_num} has no paramedic and needed covering"
+                                   if line_num in empty else "mentor rotation/coverage")
+                            generation_log.append(
+                                f"Line {line_num}: {intern_name} (request for Line {requested} denied - {why})")
+                            coverage_denials += 1
+                        else:
+                            generation_log.append(f"Line {line_num}: {intern_name} (intern rotation)")
 
                 # ── Step 3.5: Coverage repair after intern moves ──
                 # Intern rotation may have created shortfalls. Try moving interns

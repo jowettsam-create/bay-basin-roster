@@ -475,11 +475,19 @@ class CoverageAnalyzer:
     def evaluate_move(self, assignments: Dict[str, int], staff_name: str,
                       from_line: int, to_line: int) -> dict:
         """Compare shortfalls before vs after moving one person."""
+        return self.evaluate_moves(assignments, {staff_name: to_line})
+
+    def evaluate_moves(self, assignments: Dict[str, int], moves: Dict[str, int]) -> dict:
+        """Compare shortfalls before vs after moving several people at once.
+
+        Needed for line swaps: each half of a swap looks bad on its own (one
+        line left short, the other doubled up), but together they cancel out.
+        """
         before_map = self.build_coverage_map(assignments)
         before = self.count_shortfalls(before_map)
 
         test = dict(assignments)
-        test[staff_name] = to_line
+        test.update(moves)
         after_map = self.build_coverage_map(test)
         after = self.count_shortfalls(after_map)
 

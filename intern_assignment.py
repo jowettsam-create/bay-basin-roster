@@ -9,6 +9,9 @@ from roster_assignment import StaffMember
 from request_history import RequestHistory
 from roster_lines import RosterLineManager
 
+# Score added to an intern's requested line when choosing their line.
+REQUESTED_LINE_BONUS = 75
+
 
 class InternAssignmentSystem:
     """
@@ -98,7 +101,13 @@ class InternAssignmentSystem:
             
             score = 0
             reasons = []
-            
+
+            # Requested line: a strong pull, but an empty line (+100) or much
+            # better mentor variety can still outweigh it.
+            if intern.requested_line == line_num:
+                score += REQUESTED_LINE_BONUS
+                reasons.append("Requested line")
+
             # Check if intern's date requests work with this line
             if intern.requested_dates_off:
                 line_obj = self.line_manager.lines[line_num - 1]
@@ -121,7 +130,7 @@ class InternAssignmentSystem:
                 # Check for intern's leave
                 if intern.leave_periods:
                     for leave_start, leave_end, _ in intern.leave_periods:
-                        if leave_start <= leave_end:
+                        if leave_start <= current_date <= leave_end:
                             shift = 'LEAVE'
                             break
                 intern_schedule.append((current_date, shift))
